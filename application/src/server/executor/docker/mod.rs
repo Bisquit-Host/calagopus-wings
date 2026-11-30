@@ -1,7 +1,4 @@
-use crate::{
-    io::{SafeSliceExt, line_buffer::LineBuffer},
-    server::resources::ResourceUsageWatchExt,
-};
+use crate::{io::SafeSliceExt, server::resources::ResourceUsageWatchExt};
 use bollard::errors::Error::DockerResponseServerError;
 use futures::StreamExt;
 use rand::distr::SampleString;
@@ -294,7 +291,7 @@ impl HostBinding {
     }
 }
 
-fn container_server(names: Option<&[String]>) -> Option<uuid::Uuid> {
+pub(super) fn container_server(names: Option<&[String]>) -> Option<uuid::Uuid> {
     for name in names.unwrap_or_default() {
         let name = name.trim_start_matches('/');
 
@@ -310,6 +307,27 @@ fn container_server(names: Option<&[String]>) -> Option<uuid::Uuid> {
     }
 
     None
+}
+
+pub(super) async fn container_name(
+    config: &crate::config::Config,
+    server: &super::super::Server,
+) -> String {
+    let cfg = server.configuration.read().await;
+
+    if config.load().docker.server_name_in_container_name {
+        let mut filtered = String::new();
+        for c in cfg.meta.name.chars() {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                filtered.push(c);
+            }
+        }
+        filtered.truncate(63 - 1 - 36);
+
+        format!("{}.{}", filtered, cfg.uuid)
+    } else {
+        cfg.uuid.to_string()
+    }
 }
 
 impl crate::server::configuration::ServerConfiguration {
@@ -567,6 +585,7 @@ impl crate::server::configuration::ServerConfiguration {
             }
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let (mut mounts, binds) = split_binds(
             self.convert_mounts(config, filesystem, host_mounts).await,
             &config.load().docker.mount_options,
@@ -714,7 +733,10 @@ impl crate::server::configuration::ServerConfiguration {
         }
     }
 
-    fn installer_resources(&self, config: &crate::config::Config) -> bollard::models::Resources {
+    pub(super) fn installer_resources(
+        &self,
+        config: &crate::config::Config,
+    ) -> bollard::models::Resources {
         let mut resources = self.convert_container_resources(config);
 
         let config = config.load();
@@ -743,10 +765,26 @@ impl crate::server::configuration::ServerConfiguration {
     ) -> Result<Vec<String>, serde_json::Error> {
         let config = config.load();
 
-        let mut security_opt = vec!["no-new-privileges".to_string()];
+        let mut security_opt = Vec::new();
+        if !config
+            .docker
+            .container_no_new_privileges_whitelist
+            .contains(&self.uuid)
+        {
+            security_opt.push("no-new-privileges".to_string());
+        }
         if config.docker.container_apply_seccomp {
+            let mut seccomp = crate::server::configuration::seccomp::Seccomp::default();
+            if config
+                .docker
+                .container_namespaces_whitelist
+                .contains(&self.uuid)
+            {
+                seccomp.allow_names(crate::server::configuration::seccomp::NAMESPACE_SYSCALLS);
+            }
+
             security_opt.push(
-                crate::server::configuration::seccomp::Seccomp::default()
+                seccomp
                     .remove_names(
                         &self.container.seccomp.remove_allowed,
                         crate::server::configuration::seccomp::Action::Allow,
@@ -1012,42 +1050,6 @@ impl DockerExecutor {
         ContainerFirewallState::endpoint_ips(inspect)
     }
 
-    pub async fn reconcile_firewall(
-        &self,
-        servers: &[crate::remote::servers::RawServer],
-    ) -> Result<(), anyhow::Error> {
-        let mut specs = Vec::with_capacity(servers.len());
-        for server in servers {
-            let mut spec = server.settings.convert_firewall_spec(&self.app_config);
-
-            if spec.references_files() {
-                match crate::server::filesystem::cap::CapFilesystem::new(
-                    &self.app_config.data_path(spec.server),
-                )
-                .await
-                {
-                    Ok(filesystem) => {
-                        spec.files = Some(crate::server::firewall::sets::FirewallFileAccess {
-                            filesystem,
-                            notifier: None,
-                            server: None,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            server = %spec.server,
-                            "failed to open the server directory for its firewall source files: {err}"
-                        );
-                    }
-                }
-            }
-
-            specs.push(spec);
-        }
-
-        self.firewall.reconcile(&specs).await
-    }
-
     fn firewall_file_access(
         server: &Arc<super::super::InnerServer>,
     ) -> crate::server::firewall::sets::FirewallFileAccess {
@@ -1184,24 +1186,6 @@ impl DockerExecutor {
     #[cfg(not(target_os = "linux"))]
     fn detect_host_gateway() -> Option<std::net::IpAddr> {
         None
-    }
-
-    async fn container_name(&self, server: &super::super::Server) -> String {
-        let cfg = server.configuration.read().await;
-
-        if self.app_config.load().docker.server_name_in_container_name {
-            let mut filtered = String::new();
-            for c in cfg.meta.name.chars() {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    filtered.push(c);
-                }
-            }
-            filtered.truncate(63 - 1 - 36);
-
-            format!("{}.{}", filtered, cfg.uuid)
-        } else {
-            cfg.uuid.to_string()
-        }
     }
 
     async fn image_exists(&self, image: &str) -> bool {
@@ -1534,7 +1518,7 @@ struct DockerProcessHandle {
     firewall: Arc<dyn crate::server::firewall::FirewallBackend>,
 
     resource_usage: tokio::sync::watch::Sender<super::super::resources::ResourceUsage>,
-    publish_resource_usage: bool,
+    publish_resource_usage: super::PublishResourceUsage,
     bandwidth: Option<Arc<crate::server::bandwidth::Bandwidth>>,
     cfs_lock: Arc<tokio::sync::Mutex<()>>,
     boosted_limit_percent: Arc<AtomicU32>,
@@ -1557,7 +1541,7 @@ impl DockerProcessHandle {
         firewall: Arc<dyn crate::server::firewall::FirewallBackend>,
         stats_sampler: Arc<cgroup::StatsSampler>,
         status_tx: tokio::sync::mpsc::Sender<super::ProcessStatus>,
-        publish_resource_usage: bool,
+        publish_resource_usage: super::PublishResourceUsage,
         attach_stdin: bool,
         bandwidth: Option<Arc<crate::server::bandwidth::Bandwidth>>,
     ) -> Result<Self, anyhow::Error> {
@@ -1571,7 +1555,7 @@ impl DockerProcessHandle {
         >(app_config.load().system.websocket_log_count * 2);
 
         let resource_usage = server.resource_usage.clone();
-        if publish_resource_usage {
+        if publish_resource_usage != super::PublishResourceUsage::Disabled {
             let disk_bytes = server.filesystem.limiter_usage().await;
             resource_usage.send_modify(|usage| {
                 usage.wipe(server.state.get_state());
@@ -1605,77 +1589,15 @@ impl DockerProcessHandle {
         });
 
         // intentionally not aborted on drop so that it can finish writing any remaining logs to the channel
-        tokio::spawn({
-            let server = server.clone();
-            let app_config = Arc::clone(&app_config);
-
-            async move {
-                let mut line_buffer = LineBuffer::new();
-
-                let mut ratelimit_counter = 0;
-                let mut ratelimit_start = std::time::Instant::now();
-
-                let mut allow_ratelimit = || {
-                    ratelimit_counter += 1;
-
-                    let config = app_config.load();
-
-                    if config.throttles.enabled
-                        && config.throttles.line_reset_interval > 0
-                        && ratelimit_counter >= config.throttles.lines
-                    {
-                        if ratelimit_start.elapsed()
-                            < std::time::Duration::from_millis(config.throttles.line_reset_interval)
-                        {
-                            if ratelimit_counter == config.throttles.lines {
-                                tracing::debug!(
-                                    server = %server.uuid,
-                                    lines = config.throttles.lines,
-                                    reset_interval = config.throttles.line_reset_interval,
-                                    "ratelimit reached for server output"
-                                );
-
-                                server.log_daemon_with_prelude(
-                                    "Server is outputting console data too quickly -- throttling...",
-                                );
-                            }
-
-                            return false;
-                        } else {
-                            ratelimit_counter = 0;
-                            ratelimit_start = std::time::Instant::now();
-                        }
-                    }
-
-                    true
-                };
-
-                let mut emit = |slice: &[u8]| {
-                    let line = Arc::new(compact_str::CompactString::from_utf8_lossy(slice));
-
-                    if allow_ratelimit() {
-                        stdout_ratelimited_tx.send(Arc::clone(&line)).ok();
-                    }
-                    stdout_tx.send(line).ok();
-                };
-
-                while let Some(Ok(data)) = attach.output.next().await {
-                    line_buffer.extend(&data.into_bytes());
-
-                    while let Some(line) = line_buffer.next_line() {
-                        emit(line);
-                    }
-
-                    line_buffer.compact();
-                }
-
-                if let Some(line) = line_buffer.flush() {
-                    emit(line);
-                }
-
-                tracing::debug!(server = %server.uuid, "stdout task ended");
-            }
-        });
+        tokio::spawn(super::pump_output(
+            Arc::clone(server),
+            Arc::clone(&app_config),
+            attach
+                .output
+                .map(|output| output.map(|output| output.into_bytes())),
+            stdout_ratelimited_tx,
+            stdout_tx,
+        ));
 
         let stats_docker = Arc::clone(&docker);
         let stats_id = container_id.clone();
@@ -1690,7 +1612,7 @@ impl DockerProcessHandle {
         let stats_boosted_limit = Arc::clone(&boosted_limit_percent);
 
         let stats_task = tokio::spawn(async move {
-            if !publish_resource_usage {
+            if publish_resource_usage == super::PublishResourceUsage::Disabled {
                 return;
             }
 
@@ -1740,7 +1662,9 @@ impl DockerProcessHandle {
 
                 let disk_bytes = stats_server.filesystem.limiter_usage().await;
 
-                if stats_server.state.get_state() == super::super::state::ServerState::Offline {
+                if publish_resource_usage != super::PublishResourceUsage::Installer
+                    && stats_server.state.get_state() == super::super::state::ServerState::Offline
+                {
                     stats_usage.send_modify(|usage| {
                         usage.disk_bytes = disk_bytes;
                         usage.state = stats_server.state.get_state();
@@ -1873,6 +1797,33 @@ impl DockerProcessHandle {
 
                                 totals
                             }),
+                            disk: stats.blkio_stats.as_ref().and_then(|blkio| {
+                                let sum =
+                                    |entries: &[bollard::models::ContainerBlkioStatEntry],
+                                     op: &str| {
+                                        entries
+                                            .iter()
+                                            .filter(|entry| {
+                                                entry.op.as_deref().is_some_and(|entry_op| {
+                                                    entry_op.eq_ignore_ascii_case(op)
+                                                })
+                                            })
+                                            .fold(0u64, |total, entry| {
+                                                total.saturating_add(entry.value.unwrap_or(0))
+                                            })
+                                    };
+
+                                let bytes = blkio.io_service_bytes_recursive.as_deref()?;
+                                let ops =
+                                    blkio.io_serviced_recursive.as_deref().unwrap_or_default();
+
+                                Some((
+                                    sum(bytes, "read"),
+                                    sum(ops, "read"),
+                                    sum(bytes, "write"),
+                                    sum(ops, "write"),
+                                ))
+                            }),
                             cpu_total_ns: stats
                                 .cpu_stats
                                 .as_ref()
@@ -1911,6 +1862,13 @@ impl DockerProcessHandle {
                         usage.network.rx_packets = rx_packets;
                         usage.network.tx_bytes = tx_bytes;
                         usage.network.tx_packets = tx_packets;
+                    }
+
+                    if let Some((read_bytes, read_ops, write_bytes, write_ops)) = sample.disk {
+                        usage.disk.read_bytes = read_bytes;
+                        usage.disk.read_ops = read_ops;
+                        usage.disk.write_bytes = write_bytes;
+                        usage.disk.write_ops = write_ops;
                     }
 
                     usage.cpu_absolute = cpu_absolute;
@@ -2103,7 +2061,7 @@ impl DockerProcessHandle {
 
                 let process_status = match state.status {
                     Some(bollard::plugin::ContainerStateStatusEnum::RUNNING) => {
-                        if publish_resource_usage
+                        if publish_resource_usage != super::PublishResourceUsage::Disabled
                             && let Some(started_instant) = state.started_instant
                         {
                             let limit = match state_boosted_limit.load(Ordering::Relaxed) {
@@ -2129,7 +2087,7 @@ impl DockerProcessHandle {
                         continue;
                     }
                     _ => {
-                        if publish_resource_usage {
+                        if publish_resource_usage != super::PublishResourceUsage::Disabled {
                             state_usage.send_if_modified(|usage| usage.started_at.take().is_some());
                         }
                         super::ProcessStatus::Stopped {
@@ -2594,7 +2552,7 @@ impl Drop for DockerProcessHandle {
         self.stats_task.abort();
         self.stdin_task.abort();
 
-        if self.publish_resource_usage
+        if self.publish_resource_usage != super::PublishResourceUsage::Disabled
             && let Some(server) = self.server.upgrade()
         {
             self.resource_usage.wipe(server.state.get_state());
@@ -2966,6 +2924,42 @@ impl super::ServerExecutor for DockerExecutor {
         Ok(())
     }
 
+    async fn reconcile_firewall(
+        &self,
+        servers: &[crate::remote::servers::RawServer],
+    ) -> Result<(), anyhow::Error> {
+        let mut specs = Vec::with_capacity(servers.len());
+        for server in servers {
+            let mut spec = server.settings.convert_firewall_spec(&self.app_config);
+
+            if spec.references_files() {
+                match crate::server::filesystem::cap::CapFilesystem::new(
+                    &self.app_config.data_path(spec.server),
+                )
+                .await
+                {
+                    Ok(filesystem) => {
+                        spec.files = Some(crate::server::firewall::sets::FirewallFileAccess {
+                            filesystem,
+                            notifier: None,
+                            server: None,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            server = %spec.server,
+                            "failed to open the server directory for its firewall source files: {err}"
+                        );
+                    }
+                }
+            }
+
+            specs.push(spec);
+        }
+
+        self.firewall.reconcile(&specs).await
+    }
+
     async fn setup_server_process(
         &self,
         server: &super::super::Server,
@@ -2974,7 +2968,7 @@ impl super::ServerExecutor for DockerExecutor {
 
         self.pull_image(&image, server, false).await?;
 
-        let container_name = self.container_name(server).await;
+        let container_name = container_name(&self.app_config, server).await;
 
         server.filesystem.ensure_trash_directory().await;
 
@@ -3042,7 +3036,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Server,
                 true,
                 Some(Arc::clone(&self.bandwidth)),
             )
@@ -3098,7 +3092,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Server,
                 true,
                 Some(Arc::clone(&self.bandwidth)),
             )
@@ -3272,7 +3266,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Installer,
                 true,
                 None,
             )
@@ -3308,7 +3302,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Installer,
                 true,
                 None,
             )
@@ -3463,7 +3457,7 @@ impl super::ServerExecutor for DockerExecutor {
             Arc::clone(&self.firewall),
             Arc::clone(&self.stats_sampler),
             status_tx,
-            false,
+            super::PublishResourceUsage::Disabled,
             false,
             None,
         )
@@ -3675,7 +3669,7 @@ impl super::ServerExecutor for DockerExecutor {
         for server in servers {
             let container = match running.remove(&server.uuid) {
                 Some(id) => id,
-                None => self.container_name(server).await,
+                None => container_name(&self.app_config, server).await,
             };
 
             refs.insert(server.uuid, container);

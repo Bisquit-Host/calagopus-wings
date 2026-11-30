@@ -46,7 +46,9 @@ pub async fn extract_tar(
         let mut archive = tar::Archive::new(budget.reader(reader));
         archive.set_ignore_zeros(true);
         let mut directory_entries = chunked_vec::ChunkedVec::new();
-        let mut hard_links = Vec::new();
+        let mut hard_links = chunked_vec::ChunkedVec::new();
+        let mut hard_link_bytes = 0;
+        let mut hard_links_skipped = false;
         let entries = archive.entries()?;
 
         super::writers::with_writers(
@@ -140,7 +142,19 @@ pub async fn extract_tar(
                             }
 
                             if let Some(target) = options.resolve(&destination, &target) {
-                                hard_links.push((destination_path, target));
+                                let bytes =
+                                    destination_path.as_os_str().len() + target.as_os_str().len();
+                                if hard_links.len() < Archive::MAX_HARD_LINK_ENTRIES
+                                    && hard_link_bytes + bytes <= Archive::MAX_HARD_LINK_PATH_BYTES
+                                {
+                                    hard_link_bytes += bytes;
+                                    hard_links.push((destination_path, target));
+                                } else if !hard_links_skipped {
+                                    hard_links_skipped = true;
+                                    tracing::warn!(
+                                        "archive has too many hard links, skipping the rest"
+                                    );
+                                }
                             }
                         }
                         _ => {}
@@ -441,6 +455,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn file_modes_and_mtimes_are_preserved() -> Result<(), anyhow::Error> {
@@ -473,6 +488,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn file_modes_ignore_the_umask() -> Result<(), anyhow::Error> {
@@ -504,6 +520,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn extracting_over_an_existing_file_replaces_content_and_mode() -> Result<(), anyhow::Error> {

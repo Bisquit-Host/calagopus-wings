@@ -8,7 +8,6 @@ edition = "2024"
 tempfile = "3.27.0"
 unrar = { package = "unrar-ng", git = "https://github.com/0x7d8/unrar.rs.git" }
 pbs-client = { path = "../pbs-client" }
-tundra-common = { git = "https://github.com/calagopus/tundra.git" }
 tracing = { version = "0.1.41", features = ["max_level_debug"] }
 tracing-subscriber = { version = "0.3.19", features = ["chrono"] }
 tracing-appender = "0.2.3"
@@ -37,11 +36,11 @@ uuid = { workspace = true }
 rand = "0.10.0"
 tar = { workspace = true }
 zip = { version = "9.0.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-ng", "zstd", "lzma", "xz"] }
-sevenz-rust2 = { version = "0.25.0", features = ["deflate", "compress", "brotli", "zstd", "bzip2", "ppmd", "lz4"] }
+sevenz-rust2 = { version = "0.27.0", features = ["deflate", "compress", "brotli", "zstd", "bzip2", "ppmd", "lz4"] }
 flate2 = { version = "1.1.1", default-features = false, features = ["zlib-ng"] }
 sha2 = { workspace = true }
 hmac = "0.13.0"
-ddup-bak = "0.12.0"
+ddup-bak = "0.12.1"
 infer = "0.22.0"
 rustls = { workspace = true }
 bytes = { workspace = true }
@@ -49,7 +48,7 @@ ignore = "0.4.23"
 sha1 = "0.11.0"
 futures = { workspace = true }
 russh = "0.65.0"
-russh-sftp = "3.0.0"
+russh-sftp = "4.0.0"
 md5 = "0.8.0"
 human_bytes = "0.4.3"
 nu-ansi-term = "0.50.3"
@@ -59,7 +58,6 @@ dialoguer = { version = "0.12.0", default-features = false }
 sysinfo = { version = "0.40.0", default-features = false, features = ["disk", "network", "system", "user"] }
 crc32fast = { workspace = true }
 cap-std = "4.0.0"
-rustix = { version = "1.0.7", features = ["fs", "process", "net", "thread"] }
 cidr = { version = "0.3.1", features = ["serde"] }
 hickory-resolver = { workspace = true }
 constant_time_eq = "0.6.0"
@@ -67,7 +65,7 @@ new_mime_guess = "4.0.4"
 async-trait = "0.1.88"
 chrono-tz = "0.10.4"
 gzp = { version = "2.0.0", default-features = false, features = ["deflate_zlib_ng"] }
-lzma-rust2 = { version = "0.25.0", features = ["optimization"] }
+lzma-rust2 = { version = "0.26.0", features = ["optimization"] }
 bzip2 = "0.6.0"
 zstd = { workspace = true }
 base64 = "0.23.0"
@@ -101,12 +99,16 @@ parking_lot = "0.13.0"
 toml_edit = "0.25.12"
 ini-roundtrip = "0.2.1"
 yrs = "0.28.0"
-croner = { version = "4.0.0", features = ["serde"] }
-rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+croner = { version = "5.0.1", features = ["serde"] }
 time = "0.3.55"
 semver = "1.0.28"
 diffy = "0.5.2"
 qbsdiff = "1.4.4"
+
+[target.'cfg(unix)'.dependencies]
+tundra-common = { git = "https://github.com/calagopus/tundra.git" }
+rustix = { version = "1.0.7", features = ["fs", "process", "net", "thread"] }
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"

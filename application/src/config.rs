@@ -319,6 +319,9 @@ fn system_crash_detection_detect_clean_exit_as_crash() -> bool {
 fn system_crash_detection_timeout() -> u64 {
     60
 }
+fn system_crash_detection_clean_exit_codes() -> Vec<i32> {
+    vec![0]
+}
 
 fn system_file_history_enabled() -> bool {
     true
@@ -680,6 +683,9 @@ fn limits_server_concurrent_pulls() -> usize {
 }
 fn limits_file_patch_size() -> MiB {
     64u64.into()
+}
+fn limits_file_patch_total_size() -> MiB {
+    256u64.into()
 }
 
 fn throttles_enabled() -> bool {
@@ -1072,6 +1078,8 @@ nestify::nest! {
                 pub detect_clean_exit_as_crash: bool,
                 #[serde(default = "system_crash_detection_timeout")]
                 pub timeout: u64,
+                #[serde(default = "system_crash_detection_clean_exit_codes")]
+                pub clean_exit_codes: Vec<i32>,
             },
 
             #[serde(default)]
@@ -1292,6 +1300,8 @@ nestify::nest! {
             },
         },
         #[serde(default)]
+        pub executor: crate::server::executor::ExecutorKind,
+        #[serde(default)]
         #[schema(inline)]
         pub docker: #[derive(ToSchema, Deserialize, Serialize, DefaultFromSerde)] #[serde(default)] pub struct Docker {
             #[serde(default = "docker_socket")]
@@ -1403,6 +1413,10 @@ nestify::nest! {
             pub container_pid_limit: u64,
             #[serde(default = "docker_container_apply_seccomp")]
             pub container_apply_seccomp: bool,
+            #[serde(default)]
+            pub container_no_new_privileges_whitelist: HashSet<uuid::Uuid>,
+            #[serde(default)]
+            pub container_namespaces_whitelist: HashSet<uuid::Uuid>,
             #[serde(default)]
             pub container_apparmor_profile: String,
             #[serde(default)]
@@ -1520,11 +1534,12 @@ nestify::nest! {
             /// 0 = unlimited
             pub server_concurrent_pulls: usize,
             #[serde(default)]
-            /// 0 = unlimited, pulls count towards this too
+            /// 0 = unlimited
             pub server_concurrent_operations: usize,
             #[serde(default = "limits_file_patch_size")]
-            /// largest patch file, file being patched and patched result
             pub file_patch_size: MiB,
+            #[serde(default = "limits_file_patch_total_size")]
+            pub file_patch_total_size: MiB,
         },
 
         #[serde(default)]
@@ -1706,6 +1721,14 @@ pub const FORBIDDEN_PATHS: &[&str] = &[
     "system.user",
     "system.passwd",
     "docker.socket",
+    "docker.network.mode",
+    "docker.userns_mode",
+    "docker.mount_options",
+    "docker.container_apply_seccomp",
+    "docker.container_no_new_privileges_whitelist",
+    "docker.container_namespaces_whitelist",
+    "docker.container_apparmor_profile",
+    "docker.container_sysctls",
     "docker.lxcfs.directory",
     "tundra.data_directory",
     "tundra.binary",

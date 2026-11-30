@@ -1,19 +1,20 @@
+use super::{InotifyServerNotifier, ModifiedPaths};
+use crate::server::filesystem::cap;
 use parking_lot::Mutex;
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+use rustix::fs::{
+    Mode, OFlags, ResolveFlags,
+    inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     mem::MaybeUninit,
     os::{fd::OwnedFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-type FirewallFiles = Arc<Mutex<Option<(Vec<PathBuf>, Arc<tokio::sync::Notify>)>>>;
 type WatchTable = Arc<Mutex<Watches>>;
 
 const EVENT_BUFFER_SIZE: usize = 64 * 1024;
@@ -302,16 +303,44 @@ impl InotifyManager {
         uuid: uuid::Uuid,
         root: &Path,
     ) -> Result<(), std::io::Error> {
+        let Some(base) = table
+            .lock()
+            .servers
+            .get(&uuid)
+            .map(|server| server.notifier.path.clone())
+        else {
+            return Ok(());
+        };
+        let base_dir = rustix::fs::open(
+            &base,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
         let mut stack = vec![root.to_path_buf()];
 
         while let Some(dir) = stack.pop() {
+            let Ok(relative) = dir.strip_prefix(&base) else {
+                continue;
+            };
+            let dir_fd = match Self::open_beneath(&base_dir, relative) {
+                Ok(dir_fd) => dir_fd,
+                Err(err) if dir == root => return Err(err.into()),
+                Err(_) => continue,
+            };
+            let dir_fd_path = cap::proc_fd_path(&dir_fd);
+
             {
                 let mut table = table.lock();
                 let Some(server) = table.servers.get(&uuid) else {
                     return Ok(());
                 };
 
-                match inotify::add_watch(fd, dir.as_path(), WATCH_FLAGS) {
+                // the magic link resolves to the opened directory, DONT_FOLLOW would watch the link
+                match inotify::add_watch(
+                    fd,
+                    &dir_fd_path,
+                    WATCH_FLAGS.difference(WatchFlags::DONT_FOLLOW),
+                ) {
                     Ok(wd) => table.insert_dir(wd, uuid, dir.clone()),
                     Err(rustix::io::Errno::NOSPC) => {
                         tracing::error!(
@@ -327,18 +356,51 @@ impl InotifyManager {
                 }
             }
 
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = std::fs::read_dir(&dir_fd_path) else {
                 continue;
             };
 
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                    stack.push(entry.path());
+                    stack.push(dir.join(entry.file_name()));
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn open_beneath(base: &OwnedFd, relative: &Path) -> rustix::io::Result<OwnedFd> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+
+        match rustix::fs::openat2(
+            base,
+            relative,
+            flags,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM | rustix::io::Errno::AGAIN) => {}
+            result => return result,
+        }
+
+        let mut dir = rustix::io::dup(base)?;
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(name) => {
+                    dir = rustix::fs::openat(&dir, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err(rustix::io::Errno::XDEV),
+            }
+        }
+
+        Ok(dir)
     }
 
     fn unwatch_tree(fd: &Arc<OwnedFd>, table: &WatchTable, uuid: uuid::Uuid, path: &Path) {
@@ -432,68 +494,7 @@ impl InotifyManager {
     }
 }
 
-/// Directories whose own entries changed, and directories whose whole subtree has to be
-/// walked again because it appeared (created or moved in) or the events were lost.
-#[derive(Default)]
-pub struct ModifiedPaths {
-    pub directories: Vec<PathBuf>,
-    pub trees: Vec<PathBuf>,
-}
-
-impl ModifiedPaths {
-    const MAX_PATHS_BEFORE_DEDUP: usize = 512;
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.directories.is_empty() && self.trees.is_empty()
-    }
-
-    fn whole(root: PathBuf) -> Self {
-        Self {
-            directories: Vec::new(),
-            trees: vec![root],
-        }
-    }
-
-    fn deduplicate(&mut self) {
-        self.trees = crate::utils::deduplicate_paths(std::mem::take(&mut self.trees));
-        self.directories.sort();
-        self.directories.dedup();
-
-        let trees = &self.trees;
-        self.directories
-            .retain(|directory| !trees.iter().any(|tree| directory.starts_with(tree)));
-    }
-}
-
-#[derive(Clone)]
-pub struct InotifyServerNotifier {
-    path: PathBuf,
-    modified_paths: Arc<Mutex<ModifiedPaths>>,
-    is_trusted: Arc<AtomicBool>,
-    dirty_flags: [Arc<AtomicBool>; 2],
-    firewall_files: FirewallFiles,
-}
-
 impl InotifyServerNotifier {
-    pub fn new(path: PathBuf, dirty_flags: [Arc<AtomicBool>; 2]) -> Self {
-        Self {
-            path: path.clone(),
-            modified_paths: Arc::new(Mutex::new(ModifiedPaths::whole(path))),
-            is_trusted: Arc::new(AtomicBool::new(true)),
-            dirty_flags,
-            firewall_files: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn watch_firewall_files(&self, paths: Vec<PathBuf>, changed: Arc<tokio::sync::Notify>) {
-        *self.firewall_files.lock() = if paths.is_empty() {
-            None
-        } else {
-            Some((paths, changed))
-        };
-    }
-
     fn signal_firewall_files(&self, dir: &Path, name: Option<&OsStr>) {
         if let Some((files, changed)) = &*self.firewall_files.lock() {
             let path = match name {
@@ -546,27 +547,12 @@ impl InotifyServerNotifier {
             *paths = ModifiedPaths::whole(self.path.clone());
         }
     }
-
-    #[inline]
-    pub fn is_trusted(&self) -> bool {
-        self.is_trusted.load(Ordering::Relaxed)
-    }
-
-    pub fn clear_modified_paths(&self) {
-        *self.modified_paths.lock() = ModifiedPaths::default();
-    }
-
-    pub fn take_modified_paths(&self) -> ModifiedPaths {
-        let mut paths = std::mem::take(&mut *self.modified_paths.lock());
-        paths.deduplicate();
-
-        paths
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     struct Harness {
         runtime: tokio::runtime::Runtime,
