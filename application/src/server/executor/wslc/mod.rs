@@ -316,7 +316,7 @@ impl WslcProcessHandle {
 
                 struct CachedState {
                     status: String,
-                    started_at: Option<chrono::DateTime<chrono::Utc>>,
+                    started_at: Option<jiff::Timestamp>,
                     started_instant: Option<std::time::Instant>,
                     exit_code: i32,
                     cpu_limit: u32,
@@ -357,9 +357,10 @@ impl WslcProcessHandle {
                             }
                             _ => started_at.map(|started_at| {
                                 let now = std::time::Instant::now();
-                                let elapsed = (chrono::Utc::now() - started_at)
-                                    .to_std()
-                                    .unwrap_or_default();
+                                let elapsed = std::time::Duration::try_from(
+                                    jiff::Timestamp::now() - started_at,
+                                )
+                                .unwrap_or_default();
 
                                 now.checked_sub(elapsed).unwrap_or(now)
                             }),

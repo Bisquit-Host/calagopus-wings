@@ -417,10 +417,7 @@ impl DockerHelper {
         });
 
         match self.docker.start_container(container_id, None).await {
-            Ok(())
-            | Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 304, ..
-            }) => Ok(task),
+            Ok(_) => Ok(task),
             Err(err) => {
                 task.abort();
 
@@ -536,6 +533,7 @@ async fn force_remove(docker: &bollard::Docker, id: &str) -> Result<(), anyhow::
         .remove_container(
             id,
             Some(bollard::query_parameters::RemoveContainerOptions {
+                v: true,
                 force: true,
                 ..Default::default()
             }),

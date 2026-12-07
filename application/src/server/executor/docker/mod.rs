@@ -68,6 +68,27 @@ pub fn registry_credentials(
         })
 }
 
+pub async fn connect(
+    socket: &str,
+    timeout: u64,
+) -> Result<bollard::Docker, bollard::errors::Error> {
+    let docker = if socket.starts_with("http://") || socket.starts_with("tcp://") {
+        bollard::Docker::connect_with_http(socket, timeout, bollard::API_DEFAULT_VERSION)?
+    } else {
+        bollard::Docker::connect_with_local(socket, timeout, bollard::API_DEFAULT_VERSION)?
+    };
+
+    docker.negotiate_version().await
+}
+
+fn memory_reservation(resources: &bollard::models::Resources) -> Option<i64> {
+    if cgroup::engine_unified() {
+        None
+    } else {
+        resources.memory_reservation
+    }
+}
+
 #[inline]
 pub fn string_to_option(s: &str) -> Option<String> {
     if s.is_empty() {
@@ -612,7 +633,7 @@ impl crate::server::configuration::ServerConfiguration {
             exposed_ports: Some(self.convert_allocations_exposed()),
             host_config: Some(bollard::plugin::HostConfig {
                 memory: resources.memory,
-                memory_reservation: resources.memory_reservation,
+                memory_reservation: memory_reservation(&resources),
                 memory_swap: resources.memory_swap,
                 cpu_quota: resources.cpu_quota,
                 cpu_period: resources.cpu_period,
@@ -720,7 +741,7 @@ impl crate::server::configuration::ServerConfiguration {
 
         bollard::plugin::ContainerUpdateBody {
             memory: resources.memory,
-            memory_reservation: resources.memory_reservation,
+            memory_reservation: memory_reservation(&resources),
             memory_swap: resources.memory_swap,
             cpu_quota: resources.cpu_quota,
             cpu_period: resources.cpu_period,
@@ -896,6 +917,7 @@ impl DockerExt for bollard::Docker {
             .remove_container(
                 container_id,
                 Some(bollard::query_parameters::RemoveContainerOptions {
+                    v: true,
                     force: true,
                     ..Default::default()
                 }),
@@ -1095,7 +1117,7 @@ impl DockerExecutor {
 
         bollard::plugin::HostConfig {
             memory: resources.memory,
-            memory_reservation: resources.memory_reservation,
+            memory_reservation: memory_reservation(&resources),
             memory_swap: resources.memory_swap,
             cpu_quota: resources.cpu_quota,
             cpu_period: resources.cpu_period,
@@ -1938,7 +1960,7 @@ impl DockerProcessHandle {
 
             struct CachedState {
                 status: Option<bollard::plugin::ContainerStateStatusEnum>,
-                started_at: Option<chrono::DateTime<chrono::Utc>>,
+                started_at: Option<jiff::Timestamp>,
                 started_instant: Option<std::time::Instant>,
                 exit_code: i32,
                 oom_killed: bool,
@@ -2023,20 +2045,19 @@ impl DockerProcessHandle {
                     }
                     let host_config = inspect.host_config.unwrap_or_default();
 
-                    let started_at = state.started_at.as_deref().and_then(|started_at| {
-                        chrono::DateTime::parse_from_rfc3339(started_at)
-                            .ok()
-                            .map(|started_at| started_at.with_timezone(&chrono::Utc))
-                    });
+                    let started_at = state
+                        .started_at
+                        .as_deref()
+                        .and_then(|started_at| started_at.parse::<jiff::Timestamp>().ok());
                     let started_instant = match &cached {
                         Some(previous) if previous.started_at == started_at => {
                             previous.started_instant
                         }
                         _ => started_at.map(|started_at| {
                             let now = std::time::Instant::now();
-                            let elapsed = (chrono::Utc::now() - started_at)
-                                .to_std()
-                                .unwrap_or_default();
+                            let elapsed =
+                                std::time::Duration::try_from(jiff::Timestamp::now() - started_at)
+                                    .unwrap_or_default();
 
                             now.checked_sub(elapsed).unwrap_or(now)
                         }),
@@ -2082,7 +2103,7 @@ impl DockerProcessHandle {
                     }
                     _ if state
                         .started_at
-                        .is_none_or(|started_at| started_at.timestamp() <= 0) =>
+                        .is_none_or(|started_at| started_at.as_second() <= 0) =>
                     {
                         continue;
                     }
@@ -2164,7 +2185,7 @@ impl DockerProcessHandle {
 
         let generation = *NETWORK_RECREATIONS.lock().await;
         let err = match self.docker.start_container(&self.container_id, None).await {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(err) => err,
         };
 
@@ -2226,8 +2247,9 @@ impl DockerProcessHandle {
 
         self.docker
             .start_container(&self.container_id, None)
-            .await
-            .map_err(Into::into)
+            .await?;
+
+        Ok(())
     }
 
     fn get_server(&self) -> Result<Arc<super::super::InnerServer>, anyhow::Error> {
@@ -2730,6 +2752,7 @@ impl super::ProcessHandle for DockerProcessHandle {
                     }),
                 )
                 .await
+                .map(|_| ())
                 .map_err(Into::into),
         }
     }

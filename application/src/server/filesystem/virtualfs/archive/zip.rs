@@ -34,26 +34,26 @@ pub struct SortableZipEntry {
     pub name: PathBuf,
     pub size: u64,
     pub size_compressed: u64,
-    pub modified: chrono::DateTime<chrono::Utc>,
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub modified: jiff::Timestamp,
+    pub created: jiff::Timestamp,
 }
 
 impl SortableZipEntry {
     pub fn new(
         name: PathBuf,
         entry: &zip::read::ZipFile<'_, impl Read + Seek>,
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
     ) -> Self {
         Self {
             name,
             size: entry.size(),
             size_compressed: entry.compressed_size(),
             modified: crate::server::filesystem::archive::zip_entry_get_modified_time(entry)
-                .map(|dt| dt.into())
+                .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
                 .unwrap_or_default(),
             created: crate::server::filesystem::archive::zip_entry_get_created_time(entry)
-                .map(|dt| dt.into())
-                .unwrap_or_else(|| *archive_created),
+                .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
+                .unwrap_or(*archive_created),
         }
     }
 
@@ -83,7 +83,7 @@ impl SortableZipEntry {
 pub struct VirtualZipArchive {
     pub server: crate::server::Server,
     pub archive: zip::ZipArchive<MultiReader>,
-    pub archive_created: chrono::DateTime<chrono::Utc>,
+    pub archive_created: jiff::Timestamp,
     pub mime_cache: moka::sync::Cache<usize, MimeCacheValue>,
     pub sizes: Arc<crate::server::filesystem::usage::DiskUsage>,
     pub indices: Arc<HashMap<PathBuf, usize>>,
@@ -94,7 +94,7 @@ impl VirtualZipArchive {
     pub fn new(
         server: crate::server::Server,
         archive: zip::ZipArchive<MultiReader>,
-        archive_created: chrono::DateTime<chrono::Utc>,
+        archive_created: jiff::Timestamp,
     ) -> Self {
         let mut sizes = crate::server::filesystem::usage::DiskUsage::default();
         let mut indices = HashMap::with_capacity(archive.len());
@@ -197,9 +197,10 @@ impl VirtualZipArchive {
         Ok(Self::new(
             server,
             archive,
-            metadata
-                .created()
-                .map_or_else(|_| Default::default(), |dt| dt.into_std().into()),
+            metadata.created().map_or_else(
+                |_| Default::default(),
+                |dt| jiff::Timestamp::try_from(dt.into_std()).unwrap_or_default(),
+            ),
         ))
     }
 
@@ -211,7 +212,7 @@ impl VirtualZipArchive {
     }
 
     fn virtual_directory_entry(
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
         path: &Path,
         sizes: &crate::server::filesystem::usage::DiskUsage,
     ) -> DirectoryEntry {
@@ -243,7 +244,7 @@ impl VirtualZipArchive {
     }
 
     fn zip_entry_to_directory_entry(
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
         path: &Path,
         entry_index: usize,
         mime_cache: &moka::sync::Cache<usize, MimeCacheValue>,
@@ -307,11 +308,11 @@ impl VirtualZipArchive {
             r#virtual: true,
             mime: detected_mime.mime,
             modified: crate::server::filesystem::archive::zip_entry_get_modified_time(&entry)
-                .map(|dt| dt.into())
+                .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
                 .unwrap_or_default(),
             created: crate::server::filesystem::archive::zip_entry_get_created_time(&entry)
-                .map(|dt| dt.into())
-                .unwrap_or_else(|| *archive_created),
+                .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
+                .unwrap_or(*archive_created),
         }
     }
 
@@ -510,12 +511,12 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
                                 crate::server::filesystem::archive::zip_entry_get_modified_time(
                                     &entry,
                                 )
-                                .map(|dt| dt.into())
+                                .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
                                 .unwrap_or_default();
                             let c = crate::server::filesystem::archive::zip_entry_get_created_time(
                                 &entry,
                             )
-                            .map(|dt| dt.into())
+                            .and_then(|dt| jiff::Timestamp::try_from(dt).ok())
                             .unwrap_or(archive_created);
                             (m, c)
                         } else {
@@ -771,18 +772,20 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
             .ok_or(zip::result::ZipError::FileNotFound)?;
         let size = archive.by_index_raw(index)?.size();
 
-        #[ouroboros::self_referencing]
-        pub struct ZipFileReader {
-            archive: zip::ZipArchive<MultiReader>,
+        type ZipEntry<'a> = zip::read::ZipFile<'a, MultiReader>;
 
-            #[borrows(mut archive)]
-            #[covariant]
-            entry: zip::read::ZipFile<'this, MultiReader>,
-        }
+        self_cell::self_cell!(
+            struct ZipFileReader {
+                owner: self_cell::MutBorrow<zip::ZipArchive<MultiReader>>,
+
+                #[covariant]
+                dependent: ZipEntry,
+            }
+        );
 
         impl std::io::Read for ZipFileReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.with_entry_mut(|entry| entry.read(buf))
+                self.with_dependent_mut(|_, entry| entry.read(buf))
             }
         }
 
@@ -790,9 +793,10 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
             size,
             total_size: size,
             reader_range: None,
-            reader: Box::new(ZipFileReader::try_new(archive, |archive| {
-                archive.by_index(index)
-            })?),
+            reader: Box::new(ZipFileReader::try_new(
+                self_cell::MutBorrow::new(archive),
+                |archive| archive.borrow_mut().by_index(index),
+            )?),
         })
     }
     async fn async_read_file(

@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const CONTAINER_NAME: &str = "calagopus-wings-tundra";
@@ -20,6 +20,7 @@ const CREATE_ATTEMPTS: u32 = 5;
 const CREATE_BACKOFF: Duration = Duration::from_millis(200);
 const RESTART_EXEC_POLLS: u32 = 20;
 const RESTART_EXEC_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DAEMON_UNREACHABLE_GRACE: Duration = Duration::from_secs(180);
 
 fn binary_path(manager: &TundraManager) -> PathBuf {
     manager.data_dir.join("bin").join(BINARY_NAME)
@@ -83,7 +84,12 @@ async fn extract_binary(
 ) -> Result<bool, anyhow::Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    let inspect = docker.inspect_image(image).await?;
+    let inspect = docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await?;
     let digest = inspect
         .id
         .ok_or_else(|| anyhow::anyhow!("the tundra source image {image} reports no id"))?;
@@ -214,7 +220,13 @@ async fn local_image_id(
     docker: &bollard::Docker,
     image: &str,
 ) -> Result<Option<String>, anyhow::Error> {
-    match docker.inspect_image(image).await {
+    match docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+    {
         Ok(inspect) => Ok(inspect.id),
         Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
@@ -404,6 +416,7 @@ async fn remove_container(docker: &bollard::Docker, id: &str) -> Result<(), anyh
         .remove_container(
             id,
             Some(bollard::query_parameters::RemoveContainerOptions {
+                v: true,
                 force: true,
                 ..Default::default()
             }),
@@ -474,6 +487,7 @@ pub async fn stop(manager: &TundraManager) -> Result<(), anyhow::Error> {
 
 pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow::Error> {
     if !manager.serving() {
+        *manager.metrics_failing_since.lock() = None;
         return Ok(());
     }
 
@@ -509,20 +523,25 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
 
     if source.as_os_str().is_empty() {
         ensure_image(&docker, state, &source_image, "source", refresh).await?;
-        extract_binary(&docker, manager, &source_image).await?;
+        if extract_binary(&docker, manager, &source_image).await? {
+            manager.apply_pending.store(true, Ordering::Relaxed);
+        }
     } else {
         let dest = binary_path(manager);
         let digest_path = image_digest_path(manager);
         let guard = std::sync::Arc::clone(&manager.filesystem)
             .lock_owned()
             .await;
-        tokio::task::spawn_blocking(move || {
+        let changed = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            sync_binary(&source, &dest)?;
+            let changed = sync_binary(&source, &dest)?;
             std::fs::remove_file(digest_path).ok();
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(changed)
         })
         .await??;
+        if changed {
+            manager.apply_pending.store(true, Ordering::Relaxed);
+        }
     }
 
     let rendered = render_config(manager, own.tunnel_port, metrics_port, &hosts_path)?;
@@ -531,15 +550,23 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
     let guard = std::sync::Arc::clone(&manager.filesystem)
         .lock_owned()
         .await;
-    let wanted = tokio::task::spawn_blocking(move || {
+    let (changed, wanted) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        sync_config(&path, &rendered)?;
-        Ok::<_, anyhow::Error>(Applied {
-            binary_sha256: file_hash(&binary)?,
-            config_sha256: tundra_common::hash::sha256(rendered.as_bytes()),
-        })
+        let changed = sync_config(&path, &rendered)?;
+
+        Ok::<_, anyhow::Error>((
+            changed,
+            Applied {
+                binary_sha256: file_hash(&binary)?,
+                config_sha256: tundra_common::hash::sha256(rendered.as_bytes()),
+            },
+        ))
     })
     .await??;
+
+    if changed {
+        manager.apply_pending.store(true, Ordering::Relaxed);
+    }
 
     if !manager.serving() {
         return Ok(());
@@ -618,18 +645,43 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
     };
 
     if running {
-        let applied = manager.hub.request_metrics().await;
-        if applied
-            .as_ref()
-            .is_ok_and(|metrics| wanted.matches(metrics))
-        {
-            return Ok(());
+        match manager.hub.request_metrics().await {
+            Ok(metrics) if wanted.matches(&metrics) => {
+                manager.apply_pending.store(false, Ordering::Relaxed);
+                *manager.metrics_failing_since.lock() = None;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(_) if manager.apply_pending.load(Ordering::Relaxed) => {}
+            Err(err) => {
+                let mut failing_since = manager.metrics_failing_since.lock();
+                match *failing_since {
+                    Some(since) if since.elapsed() >= DAEMON_UNREACHABLE_GRACE => {
+                        tracing::warn!(
+                            "the tundra daemon has not answered metrics requests for {:?}: {:#}",
+                            since.elapsed(),
+                            err
+                        );
+                    }
+                    Some(_) => return Ok(()),
+                    None => {
+                        *failing_since = Some(Instant::now());
+                        tracing::info!(
+                            "the tundra daemon did not answer a metrics request, retrying later: {:#}",
+                            err
+                        );
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         if manager.serving() && manager.restart_due() {
             tracing::info!("requesting the tundra daemon to apply its current binary and config");
             tokio::time::timeout(Duration::from_secs(30), restart_in_place(&docker, manager))
                 .await??;
+            manager.apply_pending.store(false, Ordering::Relaxed);
+            *manager.metrics_failing_since.lock() = None;
         }
         return Ok(());
     }
@@ -663,13 +715,10 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
         return Ok(());
     }
 
-    match docker.start_container(CONTAINER_NAME, None).await {
-        Ok(())
-        | Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 304, ..
-        }) => {}
-        Err(err) => return Err(err.into()),
-    }
+    docker.start_container(CONTAINER_NAME, None).await?;
+
+    manager.apply_pending.store(false, Ordering::Relaxed);
+    *manager.metrics_failing_since.lock() = None;
 
     if manager.disabled() {
         return stop(manager).await;

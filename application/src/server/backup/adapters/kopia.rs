@@ -261,6 +261,50 @@ impl KopiaBackup {
         command
     }
 
+    #[cfg(target_os = "linux")]
+    fn get_sandboxed_command(
+        config_file: &Path,
+        cache_dir: &Path,
+        remote: &KopiaBackupConfiguration,
+        source_path: &Path,
+    ) -> Result<(tokio::process::Command, impl FnOnce() + use<>), anyhow::Error> {
+        use crate::sandbox::{
+            exec::SandboxRequest,
+            mount_namespace::{Bind, MountNamespace},
+        };
+
+        let mut mount_namespace = MountNamespace::system();
+        mount_namespace.binds.extend([
+            Bind::read_only(source_path),
+            Bind::read_only(config_file),
+            Bind::writable(cache_dir),
+        ]);
+        let request = SandboxRequest {
+            mount_namespace: Some(mount_namespace),
+            ..Default::default()
+        }
+        .keep_capabilities(rustix::thread::CapabilitySet::DAC_READ_SEARCH);
+
+        let (mut command, report) = crate::sandbox::exec::command("kopia", &request)?;
+        command
+            .env("KOPIA_PASSWORD", &remote.password)
+            .env("TZ", "UTC")
+            .arg("--config-file")
+            .arg(config_file);
+
+        Ok((command, move || report.watch("kopia snapshot create")))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn get_sandboxed_command(
+        config_file: &Path,
+        _cache_dir: &Path,
+        remote: &KopiaBackupConfiguration,
+        _source_path: &Path,
+    ) -> Result<(tokio::process::Command, impl FnOnce() + use<>), anyhow::Error> {
+        Ok((Self::get_tokio_command(config_file, remote), || {}))
+    }
+
     fn parse_human_bytes(value: &str) -> Option<u64> {
         let value = value.trim();
         let (number, unit) = value.split_once(' ').unwrap_or((value, "B"));
@@ -385,6 +429,7 @@ impl KopiaBackup {
             .arg(hostname)
             .arg("--cache-directory")
             .arg(cache_dir)
+            .arg("--no-persist-credentials")
             .output()
             .await?;
 
@@ -619,43 +664,48 @@ impl BackupCreateExt for KopiaBackup {
             }
         }
 
-        let mut command = Self::get_tokio_command(&config_file, &remote);
-        command
-            .arg("--progress")
-            .arg("--progress-update-interval")
-            .arg("1s")
-            .arg("--progress-estimation-type")
-            .arg("rough")
-            .arg("snapshot")
-            .arg("create")
-            .arg(&source_path)
-            .arg("--json")
-            .arg("--description")
-            .arg(format!("wings backup {uuid}"));
+        let snapshot_command = || {
+            let (mut command, after_spawn) =
+                Self::get_sandboxed_command(&config_file, &cache_dir, &remote, &source_path)?;
+            command
+                .arg("--progress")
+                .arg("--progress-update-interval")
+                .arg("1s")
+                .arg("--progress-estimation-type")
+                .arg("rough")
+                .arg("snapshot")
+                .arg("create")
+                .arg(&source_path)
+                .arg("--json")
+                .arg("--description")
+                .arg(format!("wings backup {uuid}"));
 
-        let create_threads = server
-            .app_state
-            .config
-            .load()
-            .system
-            .backups
-            .kopia
-            .create_threads;
-        if create_threads > 0 {
-            command.arg(format!("--parallel={create_threads}"));
-        }
+            let create_threads = server
+                .app_state
+                .config
+                .load()
+                .system
+                .backups
+                .kopia
+                .create_threads;
+            if create_threads > 0 {
+                command.arg(format!("--parallel={create_threads}"));
+            }
 
-        command
-            .arg("--tags")
-            .arg(format!("{BACKUP_UUID_TAG}:{uuid}"));
-        for (key, value) in &remote.tags {
-            command.arg("--tags").arg(format!("{key}:{value}"));
-        }
+            command
+                .arg("--tags")
+                .arg(format!("{BACKUP_UUID_TAG}:{uuid}"));
+            for (key, value) in &remote.tags {
+                command.arg("--tags").arg(format!("{key}:{value}"));
+            }
 
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            Ok::<_, anyhow::Error>((command, after_spawn))
+        };
 
         let retry_limit = server
             .app_state
@@ -669,7 +719,9 @@ impl BackupCreateExt for KopiaBackup {
             let mut attempt = 0;
 
             loop {
+                let (mut command, after_spawn) = snapshot_command()?;
                 let mut child = command.spawn()?;
+                after_spawn();
 
                 let progress_task = {
                     let progress = progress.clone();
@@ -948,7 +1000,7 @@ impl BackupExt for KopiaBackup {
                                 .unix_permissions(mode)
                                 .large_file(size >= u32::MAX as u64);
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -1149,7 +1201,7 @@ struct KopiaEntry {
     file_type: FileType,
     mode: u32,
     size: u64,
-    mtime: chrono::DateTime<chrono::Utc>,
+    mtime: jiff::Timestamp,
     oid: String,
 }
 
@@ -1174,7 +1226,7 @@ struct RawDirEntry {
     #[serde(default)]
     size: u64,
     #[serde(default)]
-    mtime: Option<chrono::DateTime<chrono::Utc>>,
+    mtime: Option<jiff::Timestamp>,
     #[serde(default)]
     obj: String,
     #[serde(default)]
@@ -1189,7 +1241,7 @@ struct RawDirSummary {
 
 fn parse_dir(bytes: &[u8]) -> Result<ParsedDir, anyhow::Error> {
     let raw: RawDirManifest = serde_json::from_slice(bytes)?;
-    let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap_or_default();
+    let epoch = jiff::Timestamp::new(0, 0).ok().unwrap_or_default();
 
     let mut entries: Vec<(CompactString, KopiaEntry)> = raw
         .entries
@@ -1405,7 +1457,7 @@ impl VirtualKopiaBackup {
             file_type: FileType::Dir,
             mode: 0o755,
             size: self.root_size,
-            mtime: chrono::DateTime::from_timestamp(0, 0).unwrap_or_default(),
+            mtime: jiff::Timestamp::new(0, 0).ok().unwrap_or_default(),
             oid: self.root_oid.to_string(),
         }
     }
@@ -1433,7 +1485,7 @@ impl VirtualKopiaBackup {
             } else {
                 entry.size
             },
-            modified: Some(entry.mtime.into()),
+            modified: std::time::SystemTime::try_from(entry.mtime).ok(),
             created: None,
         }
     }
@@ -1444,7 +1496,7 @@ impl VirtualKopiaBackup {
             .unwrap_or_default()
             .to_string_lossy()
             .into();
-        let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap_or_default();
+        let epoch = jiff::Timestamp::new(0, 0).ok().unwrap_or_default();
 
         match entry.file_type {
             FileType::Dir => {
@@ -2037,7 +2089,7 @@ impl VirtualReadableFilesystem for VirtualKopiaBackup {
                                 .large_file(size >= u32::MAX as u64);
 
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
