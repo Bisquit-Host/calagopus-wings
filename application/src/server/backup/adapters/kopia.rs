@@ -272,6 +272,15 @@ impl KopiaBackup {
             exec::SandboxRequest,
             mount_namespace::{Bind, MountNamespace},
         };
+        use rustix::thread::{CapabilitySet, capability_is_in_bounding_set};
+
+        // Docker grants DAC_OVERRIDE by default and omits DAC_READ_SEARCH.
+        // Keep the narrower capability when the container provides it.
+        let read_capability = if capability_is_in_bounding_set(CapabilitySet::DAC_READ_SEARCH)? {
+            CapabilitySet::DAC_READ_SEARCH
+        } else {
+            CapabilitySet::DAC_OVERRIDE
+        };
 
         let mut mount_namespace = MountNamespace::system();
         mount_namespace.binds.extend([
@@ -283,7 +292,7 @@ impl KopiaBackup {
             mount_namespace: Some(mount_namespace),
             ..Default::default()
         }
-        .keep_capabilities(rustix::thread::CapabilitySet::DAC_READ_SEARCH);
+        .keep_capabilities(read_capability);
 
         let (mut command, report) = crate::sandbox::exec::command("kopia", &request)?;
         command
