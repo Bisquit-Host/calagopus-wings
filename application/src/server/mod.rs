@@ -406,6 +406,11 @@ impl Server {
             config.system.data_directory =
                 crate::config::SystemPath::new(temp.path().to_string_lossy().into_owned());
             config.system.disk_check_use_inotify = false;
+            #[cfg(unix)]
+            {
+                config.system.user.uid = rustix::process::geteuid().as_raw();
+                config.system.user.gid = rustix::process::getegid().as_raw();
+            }
         }
 
         let server = Self::mock(uuid::Uuid::new_v4(), state);
@@ -420,6 +425,11 @@ impl Server {
         );
 
         (temp, server)
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn mock_state(&self) -> crate::routes::State {
+        Arc::clone(&self.app_state)
     }
 
     #[cfg(test)]

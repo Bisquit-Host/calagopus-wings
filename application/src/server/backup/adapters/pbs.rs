@@ -33,8 +33,9 @@ use itaf::encoder::{EncoderOptions, ItafEncoder, Metadata as ItafMetadata};
 use pbs_client::{
     accessor::{ArchiveEntry, ArchiveEntryKind, PbsArchive},
     config::PbsConfig,
+    crypt::CryptConfig,
     error::PbsError,
-    manifest::{BackupManifest, MANIFEST_BLOB_NAME},
+    manifest::BackupManifest,
     pxar::{
         EntryKind,
         decoder::{AsyncDecoder, Decoder},
@@ -44,6 +45,8 @@ use pbs_client::{
     writer::{ARCHIVE_NAME, META_BLOB_NAME, PbsBackupWriter},
 };
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -67,17 +70,6 @@ type GroupLockKey = (
 static GROUP_LOCKS: LazyLock<crate::utils::KeyedLocks<GroupLockKey>> =
     LazyLock::new(crate::utils::KeyedLocks::new);
 
-fn group_lock(config: &PbsConfig, backup_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let key = (
-        config.base_url().into(),
-        config.datastore.clone(),
-        config.namespace.clone().filter(|ns| !ns.is_empty()),
-        backup_id.into(),
-    );
-
-    GROUP_LOCKS.get(key)
-}
-
 pub struct PbsBackup {
     uuid: uuid::Uuid,
     config: PbsConfig,
@@ -85,17 +77,98 @@ pub struct PbsBackup {
     backup_time: i64,
 }
 
-fn build_config(remote: PbsBackupConfiguration) -> PbsConfig {
-    let fingerprint = remote.fingerprint().map(Into::into);
+impl PbsBackup {
+    fn group_lock(config: &PbsConfig, backup_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (
+            config.base_url().into(),
+            config.datastore.clone(),
+            config.namespace.clone().filter(|ns| !ns.is_empty()),
+            backup_id.into(),
+        );
 
-    PbsConfig {
-        url: remote.url.into(),
-        datastore: remote.datastore.into(),
-        namespace: remote.namespace.map(Into::into),
-        token_id: remote.token_id.into(),
-        token_secret: remote.token_secret.into(),
-        fingerprint,
-        backup_id_prefix: remote.backup_id_prefix.map(Into::into),
+        GROUP_LOCKS.get(key)
+    }
+
+    async fn load_crypt_config(
+        key: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<Arc<CryptConfig>>, anyhow::Error> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+
+        let key = key.to_string();
+        let password = password.map(str::to_string);
+        let crypt_config = tokio::task::spawn_blocking(move || {
+            CryptConfig::from_key_file(&key, password.as_deref())
+        })
+        .await??;
+
+        Ok(Some(Arc::new(crypt_config)))
+    }
+
+    fn build_config(
+        remote: PbsBackupConfiguration,
+        crypt_config: Option<Arc<CryptConfig>>,
+    ) -> PbsConfig {
+        let fingerprint = remote.fingerprint().map(Into::into);
+
+        PbsConfig {
+            url: remote.url.into(),
+            datastore: remote.datastore.into(),
+            namespace: remote.namespace.map(Into::into),
+            token_id: remote.token_id.into(),
+            token_secret: remote.token_secret.into(),
+            fingerprint,
+            backup_id_prefix: remote.backup_id_prefix.map(Into::into),
+            crypt_config,
+        }
+    }
+
+    async fn load_config(remote: PbsBackupConfiguration) -> Result<PbsConfig, anyhow::Error> {
+        let crypt_config =
+            Self::load_crypt_config(remote.encryption_key(), remote.encryption_password()).await?;
+
+        Ok(Self::build_config(remote, crypt_config))
+    }
+
+    async fn locate_backup_id(
+        config: &PbsConfig,
+        uuid: uuid::Uuid,
+        backup_time: i64,
+    ) -> Result<compact_str::CompactString, anyhow::Error> {
+        let candidates = PbsClient::new(config.clone())?
+            .snapshot_ids_at(pbs_client::naming::BACKUP_TYPE, backup_time)
+            .await?;
+
+        for backup_id in candidates {
+            if !pbs_client::naming::is_calagopus_id(config.id_prefix(), &backup_id) {
+                continue;
+            }
+
+            let reader = PbsBackupReader::connect(config, &backup_id, backup_time).await?;
+            let meta = reader.download_blob(META_BLOB_NAME).await;
+            reader.close().await;
+
+            let Ok(meta) = meta else {
+                continue;
+            };
+            let backup_uuid = serde_json::from_slice::<serde_json::Value>(&meta)
+                .ok()
+                .and_then(|meta| {
+                    meta.get("backup_uuid")
+                        .and_then(|backup_uuid| backup_uuid.as_str())
+                        .and_then(|backup_uuid| uuid::Uuid::parse_str(backup_uuid).ok())
+                });
+
+            if backup_uuid == Some(uuid) {
+                return Ok(backup_id);
+            }
+        }
+
+        Err(anyhow::anyhow!(
+            "no proxmox backup server snapshot at backup-time {backup_time} holds backup {uuid}"
+        ))
     }
 }
 
@@ -116,11 +189,11 @@ impl BackupFindExt for PbsBackup {
         let backup_time = remote.backup_created.as_second();
         let group_id = remote.group_id();
 
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         let backup_id = match group_id {
             Some(group_id) => pbs_client::naming::backup_id(config.id_prefix(), &group_id),
             // the panel forgets the server once it is deleted or the backup detached
-            None => locate_backup_id(&config, uuid, backup_time).await?,
+            None => Self::locate_backup_id(&config, uuid, backup_time).await?,
         };
 
         Ok(Some(Backup::ProxmoxBackupServer(PbsBackup {
@@ -130,45 +203,6 @@ impl BackupFindExt for PbsBackup {
             backup_time,
         })))
     }
-}
-
-async fn locate_backup_id(
-    config: &PbsConfig,
-    uuid: uuid::Uuid,
-    backup_time: i64,
-) -> Result<compact_str::CompactString, anyhow::Error> {
-    let candidates = PbsClient::new(config.clone())?
-        .snapshot_ids_at(pbs_client::naming::BACKUP_TYPE, backup_time)
-        .await?;
-
-    for backup_id in candidates {
-        if !pbs_client::naming::is_calagopus_id(config.id_prefix(), &backup_id) {
-            continue;
-        }
-
-        let mut reader = PbsBackupReader::connect(config, &backup_id, backup_time).await?;
-        let meta_raw = reader.download_file(META_BLOB_NAME).await;
-        reader.close().await;
-
-        let Ok(meta) = meta_raw.and_then(|raw| pbs_client::datablob::decode_blob(&raw)) else {
-            continue;
-        };
-        let backup_uuid = serde_json::from_slice::<serde_json::Value>(&meta)
-            .ok()
-            .and_then(|meta| {
-                meta.get("backup_uuid")
-                    .and_then(|backup_uuid| backup_uuid.as_str())
-                    .and_then(|backup_uuid| uuid::Uuid::parse_str(backup_uuid).ok())
-            });
-
-        if backup_uuid == Some(uuid) {
-            return Ok(backup_id);
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "no proxmox backup server snapshot at backup-time {backup_time} holds backup {uuid}"
-    ))
 }
 
 #[async_trait::async_trait]
@@ -191,12 +225,12 @@ impl BackupCreateExt for PbsBackup {
         let group_id = remote.group_id().ok_or_else(|| {
             anyhow::anyhow!("panel did not return a backup group for pbs backup {uuid}")
         })?;
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         config.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
 
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
 
-        let group_lock = group_lock(&config, &backup_id);
+        let group_lock = Self::group_lock(&config, &backup_id);
         let _group_guard = group_lock.lock().await;
 
         let (archive_reader, archive_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
@@ -388,13 +422,13 @@ impl BackupStreamCreateExt for PbsBackup {
         };
         let backup_time = remote.backup_created.as_second();
         let server_uuid = remote.server_uuid;
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         config.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
 
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
         let compression_threads = state.config.load().system.backups.pbs.create_threads;
 
-        let group_lock = group_lock(&config, &backup_id);
+        let group_lock = Self::group_lock(&config, &backup_id);
         let _group_guard = group_lock.lock().await;
 
         let mut writer = PbsBackupWriter::connect(&config, &backup_id, backup_time).await?;
@@ -459,30 +493,17 @@ impl BackupStreamExt for PbsBackup {
         state: &crate::routes::State,
         _download_url: Option<compact_str::CompactString>,
     ) -> Result<BackupStream, anyhow::Error> {
-        let mut reader =
+        let reader =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
 
-        let meta_raw = reader.download_file(META_BLOB_NAME).await?;
-        let meta = pbs_client::datablob::decode_blob(&meta_raw)?;
+        let meta = reader.download_blob(META_BLOB_NAME).await?;
         let meta: serde_json::Value = serde_json::from_slice(&meta)?;
         let file_name = meta
             .get("dump_file_name")
             .and_then(|name| name.as_str())
             .map(compact_str::CompactString::from)
             .ok_or_else(|| anyhow::anyhow!("pbs snapshot does not contain a database dump"))?;
-
-        let mut size = None;
-        if let Ok(manifest_raw) = reader.download_file(MANIFEST_BLOB_NAME).await
-            && let Ok(json) = pbs_client::datablob::decode_blob(&manifest_raw)
-            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&json)
-            && let Some(files) = manifest.get("files").and_then(|files| files.as_array())
-        {
-            for file in files {
-                if file.get("filename").and_then(|name| name.as_str()) == Some(DUMP_ARCHIVE_NAME) {
-                    size = file.get("size").and_then(|size| size.as_u64());
-                }
-            }
-        }
+        let size = reader.manifest().await?.file(DUMP_ARCHIVE_NAME)?.size;
 
         let (dump_reader, mut dump_writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
         let (dump_reader, signal) =
@@ -514,7 +535,7 @@ impl BackupStreamExt for PbsBackup {
 
         Ok(BackupStream {
             reader: Box::new(dump_reader),
-            size,
+            size: Some(size),
             file_name,
         })
     }
@@ -539,9 +560,11 @@ impl BackupExt for PbsBackup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         let session =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
+        session.manifest().await?;
 
         let (pxar_reader, mut pxar_writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
         let (reader, writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
@@ -647,11 +670,7 @@ impl BackupExt for PbsBackup {
                             EntryKind::Directory => {
                                 header.set_entry_type(tar::EntryType::Directory);
                                 header.set_size(0);
-                                tar.append_data(
-                                    &mut header,
-                                    format!("{}/", path.display()),
-                                    std::io::empty(),
-                                )?;
+                                tar.append_data(&mut header, path.join(""), std::io::empty())?;
                             }
                             EntryKind::File { size, .. } => {
                                 header.set_entry_type(tar::EntryType::Regular);
@@ -796,11 +815,11 @@ impl BackupExt for PbsBackup {
         Ok(ApiResponse::new_stream(reader)
             .with_header(
                 "Content-Disposition",
-                &format!(
-                    "attachment; filename={}.{}",
-                    self.uuid,
-                    archive_format.extension()
-                ),
+                &crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    archive_format.extension(),
+                )),
             )
             .with_header("Content-Type", archive_format.mime_type()))
     }
@@ -812,22 +831,13 @@ impl BackupExt for PbsBackup {
         total: Arc<AtomicU64>,
         _download_url: Option<compact_str::CompactString>,
     ) -> Result<(), anyhow::Error> {
-        let mut reader =
+        let reader =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
 
-        if let Ok(manifest_raw) = reader.download_file(MANIFEST_BLOB_NAME).await
-            && let Ok(json) = pbs_client::datablob::decode_blob(&manifest_raw)
-            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&json)
-            && let Some(files) = manifest.get("files").and_then(|files| files.as_array())
-        {
-            for file in files {
-                if file.get("filename").and_then(|name| name.as_str()) == Some(ARCHIVE_NAME)
-                    && let Some(size) = file.get("size").and_then(|size| size.as_u64())
-                {
-                    total.store(size, Ordering::SeqCst);
-                }
-            }
-        }
+        total.store(
+            reader.manifest().await?.file(ARCHIVE_NAME)?.size,
+            Ordering::SeqCst,
+        );
 
         let (pxar_reader, pxar_writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
 
@@ -976,7 +986,7 @@ impl BackupExt for PbsBackup {
             .invalidate_cached_browse(self.uuid)
             .await;
 
-        let group_lock = group_lock(&self.config, &self.backup_id);
+        let group_lock = Self::group_lock(&self.config, &self.backup_id);
         let _group_guard = group_lock.lock().await;
 
         let client = PbsClient::new(self.config.clone())?;
@@ -1003,16 +1013,18 @@ impl BackupExt for PbsBackup {
     ) -> Result<Arc<dyn VirtualReadableFilesystem>, anyhow::Error> {
         let archive =
             Arc::new(PbsArchive::connect(&self.config, &self.backup_id, self.backup_time).await?);
-
         let catalog = archive.read_catalog().await?;
         let entries =
             tokio::task::spawn_blocking(move || pbs_client::catalog::parse_catalog(&catalog))
                 .await??;
 
+        let (tree, raw_paths) = build_tree(entries);
+
         Ok(Arc::new(PbsVirtualFilesystem {
             server: server.clone(),
             archive,
-            tree: Arc::new(build_tree(entries)),
+            tree: Arc::new(tree),
+            raw_paths: Arc::new(raw_paths),
         }))
     }
 }
@@ -1020,12 +1032,14 @@ impl BackupExt for PbsBackup {
 type PbsTreeNode = TreeNode<Option<PathBuf>>;
 type PbsFileMeta = FileMeta<Option<PathBuf>>;
 
-fn build_tree(entries: Vec<ArchiveEntry>) -> PbsTreeNode {
+/// Tree names are UTF-8, so the archive paths of files that are not are returned by their lossy path.
+fn build_tree(entries: Vec<ArchiveEntry>) -> (PbsTreeNode, HashMap<PathBuf, PathBuf>) {
     let mut root = TreeNode::default();
+    let mut raw_paths = HashMap::new();
 
     for entry in entries {
-        let components: Vec<&str> = entry
-            .path
+        let lossy_path = entry.path.to_string_lossy();
+        let components: Vec<&str> = Path::new(lossy_path.as_ref())
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
@@ -1051,9 +1065,20 @@ fn build_tree(entries: Vec<ArchiveEntry>) -> PbsTreeNode {
         };
 
         root.insert(&components, tree_entry);
+
+        if entry.kind != ArchiveEntryKind::Directory {
+            match lossy_path {
+                Cow::Owned(lossy_path) => {
+                    raw_paths.insert(PathBuf::from(lossy_path), entry.path);
+                }
+                Cow::Borrowed(path) => {
+                    raw_paths.remove(Path::new(path));
+                }
+            }
+        }
     }
 
-    root.finish()
+    (root.finish(), raw_paths)
 }
 
 struct SubtreeEntry {
@@ -1070,6 +1095,7 @@ struct PbsVirtualFilesystem {
     server: crate::server::Server,
     archive: Arc<PbsArchive>,
     tree: Arc<PbsTreeNode>,
+    raw_paths: Arc<HashMap<PathBuf, PathBuf>>,
 }
 
 fn mtime_to_system_time(mtime: jiff::Timestamp) -> std::time::SystemTime {
@@ -1105,6 +1131,10 @@ fn resolve_range(
 }
 
 impl PbsVirtualFilesystem {
+    fn archive_path<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.raw_paths.get(path).map_or(path, PathBuf::as_path)
+    }
+
     fn collect_subtree(
         node: &PbsTreeNode,
         archive_dir: &Path,
@@ -1359,13 +1389,16 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
         crate::spawn_handled({
             let entry_wanted_notifier = Arc::clone(&entry_wanted_notifier);
             let archive = Arc::clone(&self.archive);
+            let raw_paths = Arc::clone(&self.raw_paths);
 
             async move {
                 for (file_type, entry_path) in flat {
                     entry_wanted_notifier.notified().await;
 
                     if file_type.is_file() {
-                        let reader = archive.open_reader(&entry_path, None).await?;
+                        let reader = archive
+                            .open_reader(raw_paths.get(&entry_path).unwrap_or(&entry_path), None)
+                            .await?;
                         entry_channel_tx
                             .send(Ok((
                                 file_type,
@@ -1411,7 +1444,9 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
         }
 
         let (window, size, reader_range) = resolve_range(range, meta.size);
-        let reader = self.archive.open_reader_blocking(path.as_ref(), window)?;
+        let reader = self
+            .archive
+            .open_reader_blocking(self.archive_path(path.as_ref()), window)?;
 
         Ok(FileRead {
             size,
@@ -1434,7 +1469,10 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
         }
 
         let (window, size, reader_range) = resolve_range(range, meta.size);
-        let reader = self.archive.open_reader(path.as_ref(), window).await?;
+        let reader = self
+            .archive
+            .open_reader(self.archive_path(path.as_ref()), window)
+            .await?;
 
         Ok(AsyncFileRead {
             size,
@@ -1452,7 +1490,7 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
         match self.tree.lookup_file(path) {
             Some(meta) if meta.file_type.is_symlink() => match &meta.symlink {
                 Some(target) => Ok(target.clone()),
-                None => Ok(self.archive.read_link_blocking(path)?),
+                None => Ok(self.archive.read_link_blocking(self.archive_path(path))?),
             },
             _ => Err(anyhow::anyhow!(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1468,7 +1506,7 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
         match self.tree.lookup_file(&path) {
             Some(meta) if meta.file_type.is_symlink() => match &meta.symlink {
                 Some(target) => Ok(target.clone()),
-                None => Ok(self.archive.read_link(&path).await?),
+                None => Ok(self.archive.read_link(self.archive_path(&path)).await?),
             },
             _ => Err(anyhow::anyhow!(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1498,6 +1536,11 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
 
         let mut entries = Vec::new();
         Self::collect_subtree(node, &base_path, Path::new(""), &is_ignored, &mut entries);
+        for entry in &mut entries {
+            if let Some(raw_path) = self.raw_paths.get(&entry.archive_path) {
+                entry.archive_path.clone_from(raw_path);
+            }
+        }
 
         let archive = Arc::clone(&self.archive);
         let threads = self
@@ -1744,6 +1787,7 @@ impl BackupTestExt for PbsBackup {
             anyhow::anyhow!("no proxmox backup server configuration was provided")
         })?;
         let fingerprint = remote.fingerprint().map(Into::into);
+        Self::load_crypt_config(remote.encryption_key(), remote.encryption_password()).await?;
 
         let client = PbsClient::new(PbsConfig {
             url: remote.url.into(),
@@ -1753,6 +1797,7 @@ impl BackupTestExt for PbsBackup {
             token_secret: remote.token_secret.into(),
             fingerprint,
             backup_id_prefix: None,
+            crypt_config: None,
         })?;
         client.check_access().await?;
 
@@ -1773,13 +1818,13 @@ impl BackupCleanExt for PbsBackup {
         let Some(group_id) = remote.group_id() else {
             return Ok(());
         };
-        let config = build_config(remote);
+        let config = Self::build_config(remote, None);
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
 
         tokio::spawn(async move {
             for attempt in 1..=CLEAN_ATTEMPTS {
                 let result = async {
-                    let group_lock = group_lock(&config, &backup_id);
+                    let group_lock = Self::group_lock(&config, &backup_id);
                     let _group_guard = group_lock.lock().await;
 
                     PbsClient::new(config.clone())?
@@ -1803,5 +1848,50 @@ impl BackupCleanExt for PbsBackup {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    fn raw(path: &[u8]) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(path))
+    }
+
+    // build_tree
+    #[test]
+    fn invalid_utf8_entries_keep_their_place_in_the_tree() {
+        let entries = [
+            (raw(b"dir"), ArchiveEntryKind::Directory),
+            (raw(b"dir/\xff"), ArchiveEntryKind::File),
+            (raw(b"\xff"), ArchiveEntryKind::Directory),
+            (raw(b"\xff/config.yml"), ArchiveEntryKind::File),
+        ]
+        .into_iter()
+        .map(|(path, kind)| ArchiveEntry {
+            path,
+            kind,
+            size: 0,
+            mode: 0o644,
+            mtime: 0,
+            symlink: None,
+        })
+        .collect();
+
+        let (tree, raw_paths) = build_tree(entries);
+
+        assert!(tree.files.is_empty());
+        assert_eq!(tree.dirs.len(), 2);
+        assert!(tree.lookup_dir(Path::new("dir")).is_some());
+
+        for (lossy, raw_path) in [
+            ("dir/\u{fffd}", raw(b"dir/\xff")),
+            ("\u{fffd}/config.yml", raw(b"\xff/config.yml")),
+        ] {
+            assert!(tree.lookup_file(Path::new(lossy)).is_some(), "{lossy}");
+            assert_eq!(raw_paths.get(Path::new(lossy)), Some(&raw_path));
+        }
     }
 }
